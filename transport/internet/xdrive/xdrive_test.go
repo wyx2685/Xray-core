@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	gotls "crypto/tls"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -14,12 +15,23 @@ import (
 	"testing"
 	"time"
 
+	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+type testLogHandler struct{}
+
+func (testLogHandler) Handle(msg xlog.Message) { log.Print(msg.String()) }
+
+func TestMain(m *testing.M) {
+	// A log worker waiting on a package-global channel would keep synctest's clock stopped.
+	xlog.RegisterHandler(testLogHandler{})
+	os.Exit(m.Run())
+}
 
 const testPatience = 30 * time.Second
 
@@ -69,6 +81,13 @@ func pairWith(t *testing.T, streamSettings *internet.MemoryStreamConfig) (client
 	}
 
 	return client, server, func() {
+		if config, err := streamConfig(streamSettings); err == nil {
+			box := spareBoxFor(config)
+			box.stop.Store(true)
+			for box.busy.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		client.Close()
 		server.Close()
 		listener.Close()
@@ -367,6 +386,10 @@ func TestStaleAnnounce(t *testing.T) {
 	}
 	if err := listener.storage.Put(ctx, uplinkPrefix("ghost")+"/000000000.seg", []byte("x")); err != nil {
 		t.Fatalf("Put: %v", err)
+	}
+	// The listener first saw this entry an hour ago on its own clock.
+	listener.firstSeen = map[string]time.Time{
+		strings.TrimPrefix(stale, sessionsDir+"/"): time.Now().Add(-time.Hour),
 	}
 
 	accepted, err := listener.acceptPending(ctx)

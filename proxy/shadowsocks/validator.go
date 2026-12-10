@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -115,6 +116,10 @@ func (v *Validator) Add(u *protocol.MemoryUser) error {
 		v.users = newUsers
 	}
 
+	if account.Ctx == nil {
+		account.Ctx, account.Cancel = context.WithCancel(context.Background())
+	}
+
 	v.users = append(v.users, u)
 
 	// 更新Email索引（如果有Email）
@@ -153,6 +158,7 @@ func (v *Validator) Del(email string) error {
 	for i, u := range v.users {
 		if u == user { // 直接比较指针
 			idx = i
+			u.Account.(*MemoryAccount).Cancel()
 			break
 		}
 	}

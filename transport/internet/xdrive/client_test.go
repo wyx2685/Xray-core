@@ -136,6 +136,7 @@ func (r *slowReader) Read(p []byte) (int, error) {
 // a request that keeps moving outlives the stall limit many times over, one
 // that stands still does not get much past it
 func TestServiceClientEndsOnlyStalledRequests(t *testing.T) {
+	t.Parallel()
 	const stall = 200 * time.Millisecond
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
@@ -218,6 +219,7 @@ func TestServiceClientEndsOnlyStalledRequests(t *testing.T) {
 // over TLS a request that stands still ends the same way, and says so, on h2
 // as on h1
 func TestServiceClientStallOverTLS(t *testing.T) {
+	t.Parallel()
 	const stall = 200 * time.Millisecond
 	for _, protos := range [][]string{chromeALPN, {"http/1.1"}} {
 		server := newTLSServer(t, &gotls.Config{NextProtos: protos}, func(w http.ResponseWriter, r *http.Request) {
@@ -739,6 +741,7 @@ func TestServiceClientH3SNI(t *testing.T) {
 
 // a request that stands still ends over h3 too, and says so
 func TestServiceClientStallOverH3(t *testing.T) {
+	t.Parallel()
 	const stall = 200 * time.Millisecond
 	server := newH3Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/stuck" {
@@ -827,6 +830,7 @@ func (r *recorder) dialUDP(ctx context.Context, dest xnet.Destination) (net.Pack
 // keepalive is off unless asked for, and so does one whose handshake failed,
 // and neither leaves anything on the context that closes the connections
 func TestServiceClientH3Closes(t *testing.T) {
+	t.Parallel()
 	server := newH3Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -986,4 +990,158 @@ func TestDriveXmuxOverH3(t *testing.T) {
 		t.Errorf("the token and 4 requests with 3 to a connection took %d connections", n)
 	}
 	waitFor(t, "the first connection of XMUX to close", func() bool { return server.closed.Load() == 1 })
+}
+
+type stallConn struct{}
+
+func (stallConn) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+type okConn struct{}
+
+func (okConn) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"id":"file-1"}`)),
+	}, nil
+}
+
+func TestSessionRetiresStalledConn(t *testing.T) {
+	oldGrace := stalledGrace
+	stalledGrace = 0
+	t.Cleanup(func() { stalledGrace = oldGrace })
+	made := atomic.Int32{}
+	transport := &sessionTransport{pool: newConnPool(nil, func(connCtx context.Context) *http.Client {
+		if made.Add(1) == 1 {
+			return &http.Client{Transport: stallConn{}}
+		}
+		return &http.Client{Transport: okConn{}}
+	})}
+	storage := &driveStorage{
+		driveShared: &driveShared{
+			token:       "token",
+			tokenExpiry: time.Now().Add(time.Hour),
+			backoff:     time.Millisecond,
+		},
+		client:   &http.Client{Transport: transport},
+		inflight: make(chan struct{}, 1),
+		reserved: make(chan struct{}, 1),
+	}
+
+	ctx := context.WithValue(context.Background(), attemptKey{}, 100*time.Millisecond)
+	code, body, err := storage.do(ctx, http.MethodPost, "http://drive.invalid/files", "", nil)
+	if err != nil {
+		t.Fatalf("the first request over a stalled connection: %v", err)
+	}
+	if code != http.StatusOK || string(body) != `{"id":"file-1"}` {
+		t.Fatalf("the stalled connection gave %d %q", code, body)
+	}
+	if n := made.Load(); n != 2 {
+		t.Fatalf("a stalled connection took %d connections, want it retired and one made after it", n)
+	}
+	if _, _, err := storage.do(ctx, http.MethodPost, "http://drive.invalid/files", "", nil); err != nil {
+		t.Fatalf("the request after the retirement: %v", err)
+	}
+	if n := made.Load(); n != 2 {
+		t.Fatalf("%d connections were made, want the healthy one kept", n)
+	}
+}
+
+func TestSessionIgnoresStallOfRetiredConn(t *testing.T) {
+	var made atomic.Int32
+	transport := &sessionTransport{pool: newConnPool(nil, func(connCtx context.Context) *http.Client {
+		made.Add(1)
+		return &http.Client{Transport: okConn{}}
+	})}
+	send := func() {
+		req, err := http.NewRequest(http.MethodGet, "http://drive.invalid/files", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	send()
+	old := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	transport.stalled(old)
+	transport.stalled(old)
+	send()
+	if n := made.Load(); n != 2 {
+		t.Fatalf("a stalled connection took %d connections, want it retired and one made after it", n)
+	}
+	transport.mu.Lock()
+	transport.slowAt, transport.retiredAt = time.Time{}, time.Time{}
+	transport.mu.Unlock()
+	transport.stalled(old)
+	transport.stalled(old)
+	send()
+	if n := made.Load(); n != 2 {
+		t.Fatalf("the stall of a retired connection took the healthy one too, %d connections", n)
+	}
+	time.Sleep(2 * time.Millisecond)
+	fresh := time.Now()
+	transport.stalled(fresh)
+	transport.stalled(fresh)
+	send()
+	if n := made.Load(); n != 3 {
+		t.Fatalf("a stall of the current connection made %d connections, want it retired", n)
+	}
+}
+
+func TestSessionSparesFreshConn(t *testing.T) {
+	transport := &sessionTransport{pool: newConnPool(nil, func(connCtx context.Context) *http.Client {
+		return &http.Client{Transport: okConn{}}
+	})}
+	send := func() {
+		req, err := http.NewRequest(http.MethodGet, "http://drive.invalid/files", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	current := func() *poolConn {
+		transport.mu.Lock()
+		defer transport.mu.Unlock()
+		return transport.client.XmuxConn.(*poolConn)
+	}
+	send()
+	conn := current()
+	transport.mu.Lock()
+	transport.takenAt, transport.served = time.Now(), false
+	transport.mu.Unlock()
+	transport.stalled(time.Now())
+	transport.stalled(time.Now())
+	if conn.IsClosed() {
+		t.Fatal("a fresh connection was retired before its grace period ended")
+	}
+	transport.mu.Lock()
+	transport.takenAt = time.Now().Add(-stalledGrace - time.Second)
+	transport.mu.Unlock()
+	transport.stalled(time.Now())
+	transport.stalled(time.Now())
+	if !conn.IsClosed() {
+		t.Fatal("a fresh connection older than its grace period was not retired")
+	}
+	send()
+	conn = current()
+	transport.mu.Lock()
+	transport.takenAt, transport.served = time.Now(), true
+	transport.slowAt, transport.retiredAt = time.Time{}, time.Time{}
+	transport.mu.Unlock()
+	transport.stalled(time.Now())
+	transport.stalled(time.Now())
+	if !conn.IsClosed() {
+		t.Fatal("a connection that had answered was not retired")
+	}
 }
