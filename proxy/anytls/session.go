@@ -484,10 +484,11 @@ func (s *session) sendStreamData(sid uint32, data buf.MultiBuffer, packetIndex u
 			binary.BigEndian.PutUint16(p[5:7], uint16(chunk.Len()))
 			merge, _ := buf.MergeMulti(buf.MultiBuffer{b}, chunk)
 			s.writeMu.Lock()
-			if err := s.writePacketWithPadding(packetIndex, merge); err != nil {
+			err := s.writePacketWithPadding(packetIndex, merge)
+			s.writeMu.Unlock()
+			if err != nil {
 				return err
 			}
-			s.writeMu.Unlock()
 		} else {
 			s.writeMu.Lock()
 			err := s.fw.writeMultiBuffer(cmdPSH, sid, chunk)

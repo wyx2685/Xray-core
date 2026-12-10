@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
+	"github.com/sagernet/sing/common/canceler"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
@@ -260,10 +261,7 @@ func (s *serverSession) handlePendingUniStream(stream *quic.ReceiveStream, heade
 		s.udpAccess.RUnlock()
 		if udpConn != nil {
 			errors.LogDebug(s.ctx, "TUIC dissociating UDP session ", sessionID, " from ", s.quicConn.RemoteAddr())
-			udpConn.closeWithError(io.ErrClosedPipe)
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+			_ = udpConn.Close()
 		}
 		return nil
 	default:
@@ -374,30 +372,30 @@ func (s *serverSession) handleUDPMessage(message *udpMessage, udpStream bool) {
 	s.udpAccess.RUnlock()
 	if udpConn == nil || udpConn.done() {
 		errors.LogDebug(s.ctx, "TUIC creating UDP relay session ", message.sessionID, " from ", s.quicConn.RemoteAddr(), " viaStream=", udpStream)
-		newUDPConn := newUDPPacketConn(s.ctx, s.quicConn, udpStream, true, s.authUser, func() {
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, message.sessionID)
-			s.udpAccess.Unlock()
-		})
-		newUDPConn.sessionID = message.sessionID
 		s.udpAccess.Lock()
-		udpConn = s.udpConnMap[message.sessionID]
+		sessionID := message.sessionID
+		udpConn = s.udpConnMap[sessionID]
 		if udpConn == nil || udpConn.done() {
-			udpConn = newUDPConn
-			s.udpConnMap[message.sessionID] = udpConn
-		} else {
-			newUDPConn.closeWithError(io.ErrClosedPipe)
+			conn := newUDPPacketConn(s.quicConn.Context(), s.quicConn, udpStream, true, s.authUser, nil)
+			conn.sessionID = sessionID
+			conn.onDestroy = func() {
+				s.udpAccess.Lock()
+				if s.udpConnMap[sessionID] == conn {
+					delete(s.udpConnMap, sessionID)
+				}
+				s.udpAccess.Unlock()
+			}
+			conn.idleTimer = canceler.New(conn.ctx, func(error) { _ = conn.Close() }, s.udpTimeout)
+			s.udpConnMap[sessionID] = conn
+			udpConn = conn
 		}
 		s.udpAccess.Unlock()
 	}
-	destination := message.destination
-	shouldStart := udpConn.markStarted(destination)
-	udpConn.inputPacket(message)
-	if !shouldStart {
+	if !udpConn.inputPacket(message) {
 		errors.LogDebug(s.ctx, "TUIC relaying UDP packet for existing session ", message.sessionID)
 		return
 	}
-	errors.LogDebug(s.ctx, "TUIC started UDP relay session ", message.sessionID, " for ", message.destination)
+	errors.LogDebug(s.ctx, "TUIC started UDP relay session ", message.sessionID)
 	go func() {
 		s.handler(udpConn)
 	}()

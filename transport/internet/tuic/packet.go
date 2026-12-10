@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
+	"github.com/sagernet/sing/common/canceler"
 
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -103,6 +104,7 @@ type udpPacketConn struct {
 	data         chan *udpMessage
 	udpStream    bool
 	udpMTU       int
+	idleTimer    *canceler.Instance
 	packetID     atomic.Uint32
 	closeOnce    sync.Once
 	isServer     bool
@@ -205,7 +207,11 @@ func (c *udpPacketConn) WritePacket(data []byte, destination xnet.Destination) e
 		destination:   destination,
 		data:          data,
 	}
-	return c.writePacketOrFragments(message, len(data))
+	err := c.writePacketOrFragments(message, len(data))
+	if err == nil && c.idleTimer != nil {
+		c.idleTimer.Update()
+	}
+	return err
 }
 
 func (c *udpPacketConn) WriteTo(p []byte, addr stdnet.Addr) (n int, err error) {
@@ -241,25 +247,19 @@ func (c *udpPacketConn) writePacketOrFragments(message *udpMessage, dataLen int)
 	return c.writePackets(fragUDPMessage(message, c.udpMTU))
 }
 
-func (c *udpPacketConn) inputPacket(message *udpMessage) {
-	if message.fragmentTotal <= 1 {
-		if c.isServer {
-			errors.LogDebug(c.ctx, "TUIC received UDP packet on session=", c.sessionID, " size=", len(message.data), " dest=", message.destination)
-		}
-		select {
-		case c.data <- message:
-		default:
-		}
-		return
+func (c *udpPacketConn) inputPacket(message *udpMessage) bool {
+	if c.idleTimer != nil {
+		c.idleTimer.Update()
 	}
-	if newMessage := c.defragger.feed(message); newMessage != nil {
-		if c.isServer {
-			errors.LogDebug(c.ctx, "TUIC reassembled UDP fragment set on session=", c.sessionID, " size=", len(newMessage.data))
-		}
-		select {
-		case c.data <- newMessage:
-		default:
-		}
+	message = c.defragger.feed(message)
+	if message == nil {
+		return false
+	}
+	select {
+	case c.data <- message:
+		return c.markStarted(message.destination)
+	default:
+		return false
 	}
 }
 
